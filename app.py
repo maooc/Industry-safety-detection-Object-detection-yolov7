@@ -63,35 +63,92 @@ def download_model_from_S3() -> str:
             raise isdException(e, sys) from e 
         
 
+# 置信度阈值配置（可通过请求参数覆盖）
+DEFAULT_CONF_THRESHOLD = 0.25
+
 @app.route("/predict", methods=['POST','GET'])
 @cross_origin()
 def predictRoute():
     try:
-        image = request.json['image']
-        # decode image
-        decodeImage(image, clApp.filename)
+        # 解析请求参数
+        if not request.is_json:
+            logging.error("Request is not JSON format")
+            return jsonify({"error": "Request must be JSON format"}), 400
         
-        # get the trained model from s3 bucket
+        image_data = request.json.get('image')
+        if not image_data:
+            logging.error("No 'image' field in request")
+            return jsonify({"error": "Missing 'image' field in request"}), 400
+        
+        # 可配置的置信度阈值
+        conf_threshold = request.json.get('conf_threshold', DEFAULT_CONF_THRESHOLD)
+        try:
+            conf_threshold = float(conf_threshold)
+            if not (0 <= conf_threshold <= 1):
+                raise ValueError("Threshold must be between 0 and 1")
+        except (ValueError, TypeError) as e:
+            logging.error(f"Invalid conf_threshold: {e}")
+            return jsonify({"error": f"Invalid conf_threshold: {str(e)}"}), 400
+        
+        # 解码图片
+        decodeImage(image_data, clApp.filename)
+        logging.info("Image decoded successfully")
+        
+        # 从S3获取训练好的模型
         model_file = download_model_from_S3()
-        logging.info(f"downloaded model file from S3 bucket!")
-        # s3 model
-        os.system("cd yolov7/ && python detect.py --weights model_file  --source ../data/inputImage.jpg")
-       
-       #  running detect.py by loading model saved in yolov7 dir
-       # os.system("cd yolov7/ && python detect.py --weights best.pt  --source ../data/inputImage.jpg")
-
-        opencodedbase64 = encodeImageIntoBase64("yolov7/runs/detect/exp/inputImage.jpg")
+        model_path = os.path.join("yolov7", model_file)
+        logging.info(f"Using model file: {model_path}")
+        
+        # 检查模型文件是否存在
+        if not os.path.exists(model_path):
+            error_msg = f"Model file not found: {model_path}"
+            logging.error(error_msg)
+            return jsonify({"error": error_msg}), 500
+        
+        # 构建检测命令 - 修复权重参数传递问题，添加置信度阈值
+        detect_cmd = f'cd yolov7/ && python detect.py --weights "{model_file}" --conf-thres {conf_threshold} --source ../data/inputImage.jpg'
+        logging.info(f"Running detection command: {detect_cmd}")
+        
+        # 执行检测并检查返回码
+        return_code = os.system(detect_cmd)
+        if return_code != 0:
+            error_msg = f"Detection failed with exit code: {return_code}"
+            logging.error(error_msg)
+            return jsonify({"error": error_msg}), 500
+        
+        logging.info("Detection completed successfully")
+        
+        # 检查输出文件
+        output_image_path = "yolov7/runs/detect/exp/inputImage.jpg"
+        if not os.path.exists(output_image_path):
+            error_msg = f"Output image not found: {output_image_path}"
+            logging.error(error_msg)
+            return jsonify({"error": error_msg}), 500
+        
+        # 编码输出图片
+        opencodedbase64 = encodeImageIntoBase64(output_image_path)
         result = {"image": opencodedbase64.decode('utf-8')}
+        
+        # 清理临时文件
         os.system("rm -rf yolov7/runs")
+        logging.info("Temporary files cleaned up")
 
     except ValueError as val:
-        print(val)
-        return Response("Value not found inside  json data")
-    except KeyError:
-        return Response("Key value error incorrect key passed")
+        error_msg = f"Value error: {str(val)}"
+        logging.error(error_msg)
+        return jsonify({"error": error_msg}), 400
+    except KeyError as ke:
+        error_msg = f"Key error: Missing key {str(ke)}"
+        logging.error(error_msg)
+        return jsonify({"error": error_msg}), 400
+    except isdException as ie:
+        error_msg = f"ISD exception: {str(ie)}"
+        logging.error(error_msg)
+        return jsonify({"error": error_msg}), 500
     except Exception as e:
-        print(e)
-        result = "Invalid input"
+        error_msg = f"Unexpected error: {str(e)}"
+        logging.error(error_msg, exc_info=True)
+        return jsonify({"error": "Internal server error"}), 500
 
     return jsonify(result)
 
