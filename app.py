@@ -1,18 +1,21 @@
-import sys,os
+import sys
+import os
+import subprocess
 from isd.pipeline.training_pipeline import TrainPipeline
 from isd.utils.main_utils import decodeImage, encodeImageIntoBase64
-from flask import Flask, request, jsonify, render_template,Response
+from flask import Flask, request, jsonify, render_template, Response
 from flask_cors import CORS, cross_origin
 from isd.configuration.s3_operations import S3Operation
 from isd.entity.config_entity import ModelPusherConfig
 from isd.exception import isdException
 from isd.logger import logging
 
-# initialize flask app
+DEFAULT_CONF_THRES = 0.25
+
 app = Flask(__name__)
 CORS(app)
 
-# user provide image
+
 class ClientApp:
     def __init__(self):
         self.filename = "inputImage.jpg"
@@ -63,37 +66,89 @@ def download_model_from_S3() -> str:
             raise isdException(e, sys) from e 
         
 
-@app.route("/predict", methods=['POST','GET'])
+@app.route("/predict", methods=['POST', 'GET'])
 @cross_origin()
 def predictRoute():
+    if not request.is_json:
+        logging.error("Request is not JSON format")
+        return Response("Request must be JSON format with Content-Type: application/json", status=400)
+    
     try:
-        image = request.json['image']
-        # decode image
-        decodeImage(image, clApp.filename)
+        request_data = request.get_json(silent=True)
+        if request_data is None:
+            logging.error("Failed to parse JSON body")
+            return Response("Invalid JSON body: unable to parse request data", status=400)
         
-        # get the trained model from s3 bucket
+        image = request_data.get('image')
+        if not image:
+            logging.error("No image provided in request")
+            return Response("Missing required field 'image' in JSON body", status=400)
+        
+        conf_thres = request_data.get('conf_thres', DEFAULT_CONF_THRES)
+        try:
+            conf_thres = float(conf_thres)
+            if not 0 < conf_thres <= 1:
+                raise ValueError("conf_thres must be between 0 and 1")
+        except (ValueError, TypeError) as e:
+            logging.warning(f"Invalid conf_thres value, using default: {DEFAULT_CONF_THRES}")
+            conf_thres = DEFAULT_CONF_THRES
+        
+        decodeImage(image, clApp.filename)
+        logging.info("Image decoded successfully")
+        
         model_file = download_model_from_S3()
-        logging.info(f"downloaded model file from S3 bucket!")
-        # s3 model
-        os.system("cd yolov7/ && python detect.py --weights model_file  --source ../data/inputImage.jpg")
-       
-       #  running detect.py by loading model saved in yolov7 dir
-       # os.system("cd yolov7/ && python detect.py --weights best.pt  --source ../data/inputImage.jpg")
-
-        opencodedbase64 = encodeImageIntoBase64("yolov7/runs/detect/exp/inputImage.jpg")
+        model_path = os.path.join('yolov7', model_file)
+        
+        if not os.path.exists(model_path):
+            abs_model_path = os.path.abspath(model_path)
+            logging.error(f"Model file not found: {abs_model_path}")
+            error_msg = f"Model file not found. Expected location: {abs_model_path}. Please ensure model is trained or downloaded from S3."
+            return Response(error_msg, status=500)
+        
+        logging.info(f"Starting inference with model: {model_path}, conf_thres: {conf_thres}")
+        
+        detect_cmd = [
+            'python', 'detect.py',
+            '--weights', model_file,
+            '--source', '../data/inputImage.jpg',
+            '--conf-thres', str(conf_thres)
+        ]
+        
+        result = subprocess.run(
+            detect_cmd,
+            cwd='yolov7',
+            capture_output=True,
+            text=True
+        )
+        
+        if result.returncode != 0:
+            logging.error(f"Inference failed: {result.stderr}")
+            return Response(f"Inference failed: {result.stderr}", status=500)
+        
+        logging.info("Inference completed successfully")
+        
+        output_image_path = "yolov7/runs/detect/exp/inputImage.jpg"
+        if not os.path.exists(output_image_path):
+            logging.error(f"Output image not found: {output_image_path}")
+            return Response("Inference output not found", status=500)
+        
+        opencodedbase64 = encodeImageIntoBase64(output_image_path)
         result = {"image": opencodedbase64.decode('utf-8')}
+        
         os.system("rm -rf yolov7/runs")
+        logging.info("Cleaned up inference output directory")
+        
+        return jsonify(result)
 
     except ValueError as val:
-        print(val)
-        return Response("Value not found inside  json data")
-    except KeyError:
-        return Response("Key value error incorrect key passed")
+        logging.error(f"Value error: {val}")
+        return Response(f"Value not found inside json data: {val}", status=400)
+    except KeyError as ke:
+        logging.error(f"Key error: {ke}")
+        return Response(f"Key value error incorrect key passed: {ke}", status=400)
     except Exception as e:
-        print(e)
-        result = "Invalid input"
-
-    return jsonify(result)
+        logging.error(f"Unexpected error during prediction: {e}")
+        return Response(f"Invalid input: {e}", status=500)
 
 
 if __name__ == "__main__":
